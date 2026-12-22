@@ -1,0 +1,7 @@
+LIBINPUT_0.12.0 {
+  global:
+    libinput_get_event;
+    libinput_device_config_tap_set_enabled;
+  local:
+    *;
+};

@@ -1,0 +1,161 @@
+--- a/src/evdev-mt-touchpad-gestures.c
++++ b/src/evdev-mt-touchpad-gestures.c
+@@ -42,7 +42,7 @@
+ 
+ #define HOLD_AND_MOTION_THRESHOLD 0.5 /* mm */
+ #define PINCH_DISAMBIGUATION_MOVE_THRESHOLD 1.5 /* mm */
+-#define DRAG_3FG_OR_SWIPE_MOVE_THRESHOLD 5 /* mm */
++#define DRAG_3FG_OR_SWIPE_MOVE_THRESHOLD 1000000 /* mm - patched: 3fg always drags */
+ 
+ enum gesture_event {
+ 	GESTURE_EVENT_RESET,
+@@ -177,6 +177,49 @@
+ }
+ 
+ static struct device_float_coords
++tp_get_3fg_drag_touches_delta(struct tp_dispatch *tp)
++{
++	struct tp_touch *t;
++	struct device_coords deltas[10];
++	double lens[10];
++	unsigned int i, count = 0;
++	double max_len = 0.0;
++	struct device_float_coords delta = { 0.0, 0.0 };
++	unsigned int nmoving = 0;
++
++	for (i = 0; i < tp->num_slots && count < ARRAY_LENGTH(deltas); i++) {
++		t = &tp->touches[i];
++
++		if (!tp_touch_active_for_gesture(tp, t) || !t->dirty)
++			continue;
++
++		deltas[count] = tp_get_delta(t);
++		lens[count] = hypot(deltas[count].x, deltas[count].y);
++		if (lens[count] > max_len)
++			max_len = lens[count];
++		count++;
++	}
++
++	if (count == 0 || max_len == 0.0)
++		return delta;
++
++	for (i = 0; i < count; i++) {
++		if (lens[i] >= max_len * 0.25) {
++			delta.x += deltas[i].x;
++			delta.y += deltas[i].y;
++			nmoving++;
++		}
++	}
++
++	if (nmoving > 0) {
++		delta.x /= nmoving;
++		delta.y /= nmoving;
++	}
++
++	return delta;
++}
++
++static struct device_float_coords
+ tp_get_raw_pointer_motion(struct tp_dispatch *tp)
+ {
+ 	struct device_float_coords raw;
+@@ -184,6 +227,8 @@
+ 	/* When a clickpad is clicked, combine motion of all active touches */
+ 	if (tp->buttons.is_clickpad && tp->buttons.state)
+ 		raw = tp_get_combined_touches_delta(tp);
++	else if (tp->gesture.state == GESTURE_STATE_3FG_DRAG)
++		raw = tp_get_3fg_drag_touches_delta(tp);
+ 	else
+ 		raw = tp_get_average_touches_delta(tp);
+ 
+@@ -1119,7 +1164,7 @@
+ tp_gesture_set_3fg_drag_timer(struct tp_dispatch *tp, usec_t time)
+ {
+ 	tp->gesture.drag_3fg_release_time = time;
+-	libinput_timer_set(&tp->gesture.drag_3fg_timer, usec_add_millis(time, 700));
++	libinput_timer_set(&tp->gesture.drag_3fg_timer, usec_add_millis(time, 450));
+ }
+ 
+ static void
+@@ -1224,10 +1269,10 @@
+ 		break;
+ 	case GESTURE_EVENT_SWIPE_START:
+ 	case GESTURE_EVENT_PINCH_START:
++	case GESTURE_EVENT_3FG_DRAG_OR_SWIPE_START:
+ 		libinput_timer_cancel(&tp->gesture.drag_3fg_timer);
+ 		tp->gesture.state = GESTURE_STATE_3FG_DRAG;
+ 		break;
+-	case GESTURE_EVENT_3FG_DRAG_OR_SWIPE_START:
+ 	case GESTURE_EVENT_3FG_DRAG_OR_SWIPE_TIMEOUT:
+ 		log_gesture_bug(tp, event);
+ 		break;
+@@ -1391,6 +1436,39 @@
+ 		return;
+ 	}
+ 
++	/* Patched: for 3-finger drag, check ALL active touches (not just top/bottom)
++	 * so either moving all 3 fingers OR keeping 2 still while sliding 1 finger
++	 * starts dragging immediately without 80ms delay or thumb/spacing rejection.
++	 */
++	if (tp->drag_3fg.nfingers > 0 &&
++	    tp->gesture.finger_count == tp->drag_3fg.nfingers) {
++		if (tp->gesture.state == GESTURE_STATE_3FG_DRAG_RELEASED) {
++			tp_gesture_handle_event(tp,
++						GESTURE_EVENT_3FG_DRAG_OR_SWIPE_START,
++						time);
++			return;
++		}
++
++		struct tp_touch *t;
++		double max_moved_mm = 0.0;
++
++		tp_for_each_touch(tp, t) {
++			if (!tp_touch_active_for_gesture(tp, t))
++				continue;
++			struct phys_coords moved = tp_gesture_mm_moved(tp, t);
++			double mm = hypot(moved.x, moved.y);
++			if (mm > max_moved_mm)
++				max_moved_mm = mm;
++		}
++
++		if (max_moved_mm >= 0.8) {
++			tp_gesture_handle_event(tp,
++						GESTURE_EVENT_3FG_DRAG_OR_SWIPE_START,
++						time);
++		}
++		return;
++	}
++
+ 	/* Need more margin for error when there are more fingers */
+ 	max_move += 2.0 * (tp->gesture.finger_count - 2);
+ 	min_move += 0.5 * (tp->gesture.finger_count - 2);
+@@ -1612,6 +1690,8 @@
+ 	}
+ 
+ 	tp->gesture.initial_time = time;
++	for (i = 0; i < ntouches && i < tp->num_slots; i++)
++		touches[i]->gesture.initial = touches[i]->point;
+ 	first->gesture.initial = first->point;
+ 	second->gesture.initial = second->point;
+ 	tp->gesture.touches[0] = first;
+@@ -1888,15 +1968,11 @@
+ static void
+ tp_gesture_handle_state_3fg_drag_or_swipe_start(struct tp_dispatch *tp, usec_t time)
+ {
+-	const struct normalized_coords zero = { 0.0, 0.0 };
+-	gesture_notify_swipe(&tp->device->base,
+-			     time,
+-			     LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN,
+-			     tp->gesture.finger_count,
+-			     &zero,
+-			     &zero);
+-	tp->gesture.state = GESTURE_STATE_3FG_DRAG_OR_SWIPE;
+-	tp_gesture_set_3fg_drag_3fg_or_swipe_timer(tp, time);
++	/* Patched: jump straight into 3-finger drag with zero 80ms wait
++	 * and no swipe fallback (4-finger handles workspace/overview swipes).
++	 */
++	tp_gesture_handle_state_3fg_drag_start(tp, time);
++	tp_gesture_handle_state_3fg_drag(tp, time);
+ }
+ 
+ static void

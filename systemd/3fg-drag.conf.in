@@ -1,0 +1,5 @@
+# User-level systemd drop-in for GNOME Shell (org.gnome.Shell@.service)
+# Enables macOS-style instant 3-finger drag via libinput without touching system files.
+[Service]
+Environment="LD_PRELOAD=@HOME@/.local/lib/libenable-3fg-drag.so"
+Environment="LD_LIBRARY_PATH=@HOME@/.local/lib/libinput-3fg/lib/x86_64-linux-gnu"

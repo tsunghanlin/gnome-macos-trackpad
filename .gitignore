@@ -1,0 +1,8 @@
+*.so
+*.o
+build/
+tmp/
+.cache/
+*.tar.*
+*.deb
+*.zip
